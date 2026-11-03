@@ -84,7 +84,47 @@ public final class ExplosionEntityStage {
     private static final double[] GROUP_EYE_Y = new double[GROUP_CAPACITY];
     private static final float[] GROUP_EXPOSURE = new float[GROUP_CAPACITY];
     private static final int[] GROUP_UNIT = new int[GROUP_CAPACITY];
+    // True for slots stored by groupStore (full key present). Slots created by
+    // bindGroupSlot() carry only old delta + unit (their key lives in the TNT
+    // sample table), so the generic key lookup must skip them.
+    private static final boolean[] GROUP_HAS_KEY = new boolean[GROUP_CAPACITY];
     private static int groupSize;
+    // Pre-explosion deltaMovement of each group. It is part of the group key
+    // because the apply step now computes the post-push delta once per group and
+    // shares it: vanilla Entity#push is exactly
+    // setDeltaMovement(oldDelta.add(kb)) + needsSync. Two victims only share that
+    // value when their old delta is identical, so it must be captured and keyed.
+    private static final double[] GROUP_OLD_DELTA_X = new double[GROUP_CAPACITY];
+    private static final double[] GROUP_OLD_DELTA_Y = new double[GROUP_CAPACITY];
+    private static final double[] GROUP_OLD_DELTA_Z = new double[GROUP_CAPACITY];
+    // Lazily computed shared post-push delta per group slot, per blast. Null means
+    // vanilla push's finite filter rejected the impulse (nothing is written, and
+    // needsSync is not set). Main-thread only; reset by the apply loop.
+    private static final Vec3[] GROUP_SHARED_DELTA = new Vec3[GROUP_CAPACITY];
+    private static final boolean[] GROUP_SHARED_READY = new boolean[GROUP_CAPACITY];
+    // unit index -> group slot for grouped units (-1 otherwise); lets the apply
+    // loop find the group's shared delta without a second lookup.
+    private static int[] UNIT_GROUP_SLOT = new int[8192];
+
+    // Exact-class PrimedTnt live sample table: one lookup caches both the sampled
+    // live exposure and the group slot. For an exact PrimedTnt the collision
+    // context is position-only (entity bottom + shift-down) and the bounding box
+    // is a pure function of the feet position (fixed 0.98 dimensions, eyeY ==
+    // feetY), so (feet xyz, old delta xyz) fully determines the vanilla exposure
+    // and the grouped snapshot values. This replaces the generic dedup lookup plus
+    // the group lookup for the dominant 93k-TNT-pile victim type. The generic
+    // path (capacity EXPOSURE_DEDUP_CAPACITY, no unit) stays for non-TNT victims.
+    private static final int TNT_SAMPLE_CAPACITY = GROUP_CAPACITY;
+    private static final double[] TNT_SAMPLE_FEET_X = new double[TNT_SAMPLE_CAPACITY];
+    private static final double[] TNT_SAMPLE_FEET_Y = new double[TNT_SAMPLE_CAPACITY];
+    private static final double[] TNT_SAMPLE_FEET_Z = new double[TNT_SAMPLE_CAPACITY];
+    private static final double[] TNT_SAMPLE_DELTA_X = new double[TNT_SAMPLE_CAPACITY];
+    private static final double[] TNT_SAMPLE_DELTA_Y = new double[TNT_SAMPLE_CAPACITY];
+    private static final double[] TNT_SAMPLE_DELTA_Z = new double[TNT_SAMPLE_CAPACITY];
+    private static final float[] TNT_SAMPLE_EXPOSURE = new float[TNT_SAMPLE_CAPACITY];
+    /** Group slot bound to the sample, or -1 when no groupable victim used it yet. */
+    private static final int[] TNT_SAMPLE_GROUP_SLOT = new int[TNT_SAMPLE_CAPACITY];
+    private static int tntSampleSize;
 
     // Per-blast exposure dedup scratch (cleared at every capture, primitive only).
     // For a non-living entity whose collision context reads nothing but its own
@@ -196,6 +236,7 @@ public final class ExplosionEntityStage {
             List<ExplosionEntityDamageComputer.EntityDamageResult> results,
             Entity[] refs, int refCount, int[] unitOfVictim, boolean[] unitIsGroup,
             ExplosionContext ctx) {
+        java.util.Arrays.fill(GROUP_SHARED_READY, 0, groupSize, false);
         long groupedVictims = 0;
         for (int i = 0; i < refCount; i++) {
             int unit = unitOfVictim[i];
@@ -203,7 +244,7 @@ public final class ExplosionEntityStage {
             if (r == null) continue;
             Entity entity = refs[i];
             if (unitIsGroup[unit]) {
-                applyGroupedDamage(r, entity);
+                applyGroupedDamage(r, entity, unit);
                 groupedVictims++;
             } else {
                 applyEntityDamage(r, entity, ctx);
@@ -215,12 +256,35 @@ public final class ExplosionEntityStage {
     /** Grouped victim apply: for an exact-class PrimedTnt victim the damage,
      *  bookkeep and onExplosionHit steps are all proven vanilla no-ops (final
      *  hurtServer -> false, non-projectile/non-player, Entity default empty
-     *  onExplosionHit), so only the ordered push remains. push(double,double,
-     *  double) is the same call vanilla reaches through pushFromExplosion(Vec3)
-     *  without allocating the intermediate Vec3. */
+     *  onExplosionHit), so only the ordered push remains.
+     *
+     *  <p>The group key contains the pre-explosion deltaMovement, so every member
+     *  of the group would compute the same vanilla {@code push} result
+     *  ({@code oldDelta.add(kb)}). The new delta is built once per group and
+     *  assigned to each member, preserving the per-victim write order and the
+     *  finite filter: {@link #sharedPushDelta} returns null when vanilla push
+     *  would write nothing, and {@code setDeltaMovement} applies vanilla's own
+     *  finite guard for the value itself.</p> */
     private static void applyGroupedDamage(
-            ExplosionEntityDamageComputer.EntityDamageResult result, Entity entity) {
-        entity.push(result.kbX(), result.kbY(), result.kbZ());
+            ExplosionEntityDamageComputer.EntityDamageResult result, Entity entity, int unit) {
+        int slot = UNIT_GROUP_SLOT[unit];
+        if (slot < 0) {
+            // Defensive fallback: a grouped unit without a bound slot cannot share
+            // the precomputed delta; the per-victim call is behaviourally identical.
+            entity.push(result.kbX(), result.kbY(), result.kbZ());
+            return;
+        }
+        if (!GROUP_SHARED_READY[slot]) {
+            GROUP_SHARED_READY[slot] = true;
+            GROUP_SHARED_DELTA[slot] = sharedPushDelta(
+                    GROUP_OLD_DELTA_X[slot], GROUP_OLD_DELTA_Y[slot], GROUP_OLD_DELTA_Z[slot],
+                    result.kbX(), result.kbY(), result.kbZ());
+        }
+        Vec3 sharedDelta = GROUP_SHARED_DELTA[slot];
+        if (sharedDelta != null) {
+            entity.setDeltaMovement(sharedDelta);
+            entity.needsSync = true;
+        }
     }
 
     /** Captured compute units plus the per-victim unit mapping and the
@@ -252,6 +316,7 @@ public final class ExplosionEntityStage {
                 || ctx.damageCalculator().getClass() == EntityBasedExplosionDamageCalculator.class;
         exposureDedupSize = 0;
         groupSize = 0;
+        tntSampleSize = 0;
         // [0] = victims routed to the live vanilla exposure path,
         // [1] = exposure samples reused through the context-keyed dedup slot.
         final int[] captureStats = new int[2];
@@ -331,6 +396,11 @@ public final class ExplosionEntityStage {
             float knockbackMultiplier;
             float exposure = 0.0F;
             boolean exposurePreset = false;
+            // Live-sample table slot for this victim: exact TNT table when
+            // tntSample, generic exposure-dedup table otherwise; -1 = uncached.
+            int liveSampleSlot = -1;
+            boolean tntSample = false;
+            double oldDeltaX = 0.0, oldDeltaY = 0.0, oldDeltaZ = 0.0;
             boolean liveExposure = stateDependent;
             if (!liveExposure) {
                 // Short-circuit ordering matters: the powder-snow predicate (a type
@@ -355,12 +425,34 @@ public final class ExplosionEntityStage {
                 // damage or knockback; with both inert the value is never read.
                 // The flat-view worker path applies the same condition.
                 if (shouldDamage || knockbackMultiplier != 0.0F) {
-                    if (exposureContextIsPositionOnly(entity, hasPowderSnow)) {
-                        boolean descending = entity.isDescending();
-                        int slot = exposureDedupLookup(bb, feetY, descending);
-                        if (slot >= 0) {
+                    final boolean positionOnly = exactPrimedTnt
+                            ? exactPrimedTntPositionOnly(entity, hasPowderSnow)
+                            : exposureContextIsPositionOnly(entity, hasPowderSnow);
+                    if (exactPrimedTnt && positionOnly) {
+                        // Single-lookup fast path for the dominant dense-TNT victim:
+                        // the live exposure and the group slot are cached together,
+                        // keyed by (feet xyz, old delta xyz) - see TNT_SAMPLE_*.
+                        Vec3 oldDelta = entity.getDeltaMovement();
+                        oldDeltaX = oldDelta.x;
+                        oldDeltaY = oldDelta.y;
+                        oldDeltaZ = oldDelta.z;
+                        liveSampleSlot = tntSampleLookup(feetX, feetY, feetZ,
+                                oldDeltaX, oldDeltaY, oldDeltaZ);
+                        if (liveSampleSlot >= 0) {
                             captureStats[1]++;
-                            exposure = EXPOSURE_DEDUP_VALUE[slot];
+                            exposure = TNT_SAMPLE_EXPOSURE[liveSampleSlot];
+                        } else {
+                            exposure = computeContextAwareExposure(entity, centerX, centerY, centerZ);
+                            liveSampleSlot = tntSampleStore(feetX, feetY, feetZ,
+                                    oldDeltaX, oldDeltaY, oldDeltaZ, exposure);
+                        }
+                        tntSample = true;
+                    } else if (positionOnly) {
+                        boolean descending = entity.isDescending();
+                        liveSampleSlot = exposureDedupLookup(bb, feetY, descending);
+                        if (liveSampleSlot >= 0) {
+                            captureStats[1]++;
+                            exposure = EXPOSURE_DEDUP_VALUE[liveSampleSlot];
                         } else {
                             exposure = computeContextAwareExposure(entity, centerX, centerY, centerZ);
                             exposureDedupStore(bb, feetY, descending, exposure);
@@ -398,9 +490,23 @@ public final class ExplosionEntityStage {
                     && exactPrimedTnt;
             int unit;
             if (groupable) {
-                int group = groupLookup(feetX, feetY, feetZ, eyeY, exposure);
-                if (group >= 0) {
-                    VICTIM_UNITS[victimIndex] = GROUP_UNIT[group];
+                if (!tntSample) {
+                    // Non-position-only exact TNT (falling / walk-on-powder): the
+                    // generic group key still applies, now including the old delta.
+                    Vec3 oldDelta = entity.getDeltaMovement();
+                    oldDeltaX = oldDelta.x;
+                    oldDeltaY = oldDelta.y;
+                    oldDeltaZ = oldDelta.z;
+                }
+                int groupSlot;
+                if (tntSample && liveSampleSlot >= 0) {
+                    groupSlot = TNT_SAMPLE_GROUP_SLOT[liveSampleSlot];
+                } else {
+                    groupSlot = groupLookup(feetX, feetY, feetZ, eyeY, exposure,
+                            oldDeltaX, oldDeltaY, oldDeltaZ);
+                }
+                if (groupSlot >= 0) {
+                    VICTIM_UNITS[victimIndex] = GROUP_UNIT[groupSlot];
                     return false;
                 }
                 boolean asGroup = groupSize < GROUP_CAPACITY;
@@ -410,7 +516,13 @@ public final class ExplosionEntityStage {
                         shouldDamage, knockbackMultiplier, exposure, exposurePreset,
                         kbRes), asGroup);
                 if (asGroup) {
-                    groupStore(feetX, feetY, feetZ, eyeY, exposure, unit);
+                    if (tntSample && liveSampleSlot >= 0) {
+                        TNT_SAMPLE_GROUP_SLOT[liveSampleSlot] =
+                                bindGroupSlot(oldDeltaX, oldDeltaY, oldDeltaZ, unit);
+                    } else {
+                        groupStore(feetX, feetY, feetZ, eyeY, exposure,
+                                oldDeltaX, oldDeltaY, oldDeltaZ, unit);
+                    }
                 }
             } else {
                 unit = addComputeUnit(new ExplosionEntityDamageComputer.EntityDamageSnapshot(entity.getId(),
@@ -437,26 +549,39 @@ public final class ExplosionEntityStage {
         int index = CAPTURE_UNITS.size();
         CAPTURE_UNITS.add(unit);
         if (index >= UNIT_IS_GROUP.length) {
-            UNIT_IS_GROUP = java.util.Arrays.copyOf(UNIT_IS_GROUP, UNIT_IS_GROUP.length * 2);
+            int capacity = UNIT_IS_GROUP.length * 2;
+            UNIT_IS_GROUP = java.util.Arrays.copyOf(UNIT_IS_GROUP, capacity);
+            UNIT_GROUP_SLOT = java.util.Arrays.copyOf(UNIT_GROUP_SLOT, capacity);
         }
         UNIT_IS_GROUP[index] = grouped;
+        UNIT_GROUP_SLOT[index] = -1;
         return index;
     }
 
-    /** Finds the compute unit shared by victims with the same captured values;
-     *  see the grouping condition in {@code captureEntityDamageSnapshots}. */
-    static int groupLookup(double feetX, double feetY, double feetZ, double eyeY, float exposure) {
+    /**
+     * Finds the group slot for a victim; the group key includes the old
+     * deltaMovement so the apply step can share one post-push delta per group
+     * (vanilla push is setDeltaMovement(old.add(kb)) + needsSync).
+     */
+    static int groupLookup(double feetX, double feetY, double feetZ, double eyeY, float exposure,
+                           double oldDeltaX, double oldDeltaY, double oldDeltaZ) {
         for (int i = 0; i < groupSize; i++) {
+            if (!GROUP_HAS_KEY[i]) continue;
             if (GROUP_FEET_X[i] == feetX && GROUP_FEET_Y[i] == feetY && GROUP_FEET_Z[i] == feetZ
-                    && GROUP_EYE_Y[i] == eyeY && GROUP_EXPOSURE[i] == exposure) {
+                    && GROUP_EYE_Y[i] == eyeY && GROUP_EXPOSURE[i] == exposure
+                    && GROUP_OLD_DELTA_X[i] == oldDeltaX
+                    && GROUP_OLD_DELTA_Y[i] == oldDeltaY
+                    && GROUP_OLD_DELTA_Z[i] == oldDeltaZ) {
                 return i;
             }
         }
         return -1;
     }
 
+    /** Stores a group keyed by the full captured values and binds its unit. */
     static void groupStore(double feetX, double feetY, double feetZ, double eyeY,
-                           float exposure, int unit) {
+                           float exposure, double oldDeltaX, double oldDeltaY, double oldDeltaZ,
+                           int unit) {
         if (groupSize >= GROUP_CAPACITY) return;
         int i = groupSize++;
         GROUP_FEET_X[i] = feetX;
@@ -464,7 +589,29 @@ public final class ExplosionEntityStage {
         GROUP_FEET_Z[i] = feetZ;
         GROUP_EYE_Y[i] = eyeY;
         GROUP_EXPOSURE[i] = exposure;
+        GROUP_OLD_DELTA_X[i] = oldDeltaX;
+        GROUP_OLD_DELTA_Y[i] = oldDeltaY;
+        GROUP_OLD_DELTA_Z[i] = oldDeltaZ;
         GROUP_UNIT[i] = unit;
+        GROUP_HAS_KEY[i] = true;
+        UNIT_GROUP_SLOT[unit] = i;
+    }
+
+    /**
+     * Binds an existing compute unit to a fresh group slot (the TNT fast path
+     * already holds the group key in its own sample table). Returns the slot, or
+     * -1 when the shared group table is full.
+     */
+    static int bindGroupSlot(double oldDeltaX, double oldDeltaY, double oldDeltaZ, int unit) {
+        if (groupSize >= GROUP_CAPACITY) return -1;
+        int slot = groupSize++;
+        GROUP_OLD_DELTA_X[slot] = oldDeltaX;
+        GROUP_OLD_DELTA_Y[slot] = oldDeltaY;
+        GROUP_OLD_DELTA_Z[slot] = oldDeltaZ;
+        GROUP_UNIT[slot] = unit;
+        GROUP_HAS_KEY[slot] = false;
+        UNIT_GROUP_SLOT[unit] = slot;
+        return slot;
     }
 
     /** Test hook: compute unit recorded for a group slot. */
@@ -475,6 +622,87 @@ public final class ExplosionEntityStage {
     /** Test hook: number of group slots used by the current/last capture. */
     static int groupCount() {
         return groupSize;
+    }
+
+    // ── Exact-PrimedTnt live sample table (dedup + group in one lookup) ──────
+
+    /** Looks up the cached live sample for an exact PrimedTnt's
+     *  {@code (feet xyz, old delta xyz)}; -1 when this context was not sampled. */
+    static int tntSampleLookup(double feetX, double feetY, double feetZ,
+                               double oldDeltaX, double oldDeltaY, double oldDeltaZ) {
+        for (int i = 0; i < tntSampleSize; i++) {
+            if (TNT_SAMPLE_FEET_X[i] == feetX && TNT_SAMPLE_FEET_Y[i] == feetY
+                    && TNT_SAMPLE_FEET_Z[i] == feetZ
+                    && TNT_SAMPLE_DELTA_X[i] == oldDeltaX
+                    && TNT_SAMPLE_DELTA_Y[i] == oldDeltaY
+                    && TNT_SAMPLE_DELTA_Z[i] == oldDeltaZ) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Caches one sampled live exposure; returns the slot or -1 when full. */
+    static int tntSampleStore(double feetX, double feetY, double feetZ,
+                              double oldDeltaX, double oldDeltaY, double oldDeltaZ, float exposure) {
+        if (tntSampleSize >= TNT_SAMPLE_CAPACITY) return -1;
+        int i = tntSampleSize++;
+        TNT_SAMPLE_FEET_X[i] = feetX;
+        TNT_SAMPLE_FEET_Y[i] = feetY;
+        TNT_SAMPLE_FEET_Z[i] = feetZ;
+        TNT_SAMPLE_DELTA_X[i] = oldDeltaX;
+        TNT_SAMPLE_DELTA_Y[i] = oldDeltaY;
+        TNT_SAMPLE_DELTA_Z[i] = oldDeltaZ;
+        TNT_SAMPLE_EXPOSURE[i] = exposure;
+        TNT_SAMPLE_GROUP_SLOT[i] = -1;
+        return i;
+    }
+
+    /** Test hook: sampled exposure cached at a TNT sample slot. */
+    static float tntSampleExposure(int slot) {
+        return TNT_SAMPLE_EXPOSURE[slot];
+    }
+
+    /** Test hook: group slot bound to a TNT sample slot (-1 when unbound). */
+    static int tntSampleGroupSlot(int slot) {
+        return TNT_SAMPLE_GROUP_SLOT[slot];
+    }
+
+    /** Test hook: number of TNT sample slots used by the current/last capture. */
+    static int tntSampleCount() {
+        return tntSampleSize;
+    }
+
+    /**
+     * Vanilla {@code Entity#push(double,double,double)} applied to a known old
+     * delta: {@code setDeltaMovement(old.add(kb))} then {@code needsSync = true},
+     * guarded by the same finite filter. Returns the new delta, or null when the
+     * impulse is not finite (vanilla then writes nothing, including needsSync).
+     * Package-private for the apply tests.
+     */
+    static Vec3 sharedPushDelta(double oldX, double oldY, double oldZ,
+                                double kbX, double kbY, double kbZ) {
+        if (!Double.isFinite(kbX) || !Double.isFinite(kbY) || !Double.isFinite(kbZ)) {
+            return null;
+        }
+        return new Vec3(oldX + kbX, oldY + kbY, oldZ + kbZ);
+    }
+
+    /**
+     * True when an exact-class PrimedTnt's live {@code getSeenPercent} exposure
+     * depends only on its position/feet-Y/shift state - i.e. the generic
+     * {@link #exposureContextIsPositionOnly} predicate reduces to the TNT case.
+     * The powder-snow walkability lookup is memoised per capture (every exact
+     * PrimedTnt shares the same type, and tags cannot change within a tick).
+     */
+    private static boolean exactPrimedTntPositionOnly(Entity entity, boolean hasPowderSnow) {
+        if (entity.fallDistance > 2.5) return false;
+        if (!hasPowderSnow) return true;
+        if (!PRIMED_TNT_POWDER_KNOWN) {
+            PRIMED_TNT_POWDER_WALKABLE = PowderSnowBlock.canEntityWalkOnPowderSnow(entity);
+            PRIMED_TNT_POWDER_KNOWN = true;
+        }
+        return !PRIMED_TNT_POWDER_WALKABLE;
     }
 
     /**
@@ -497,17 +725,7 @@ public final class ExplosionEntityStage {
      */
     private static boolean exposureContextIsPositionOnly(Entity entity, boolean hasPowderSnow) {
         if (entity.getClass() == PrimedTnt.class) {
-            // Exact PrimedTnt cannot be living/falling-block/minecart, so only its
-            // fall distance and the powder-snow type tag can matter. With no powder
-            // snow in the view the tag is irrelevant; with powder snow it is the
-            // same for every exact PrimedTnt of the blast (memoised per capture).
-            if (entity.fallDistance > 2.5) return false;
-            if (!hasPowderSnow) return true;
-            if (!PRIMED_TNT_POWDER_KNOWN) {
-                PRIMED_TNT_POWDER_WALKABLE = PowderSnowBlock.canEntityWalkOnPowderSnow(entity);
-                PRIMED_TNT_POWDER_KNOWN = true;
-            }
-            return !PRIMED_TNT_POWDER_WALKABLE;
+            return exactPrimedTntPositionOnly(entity, hasPowderSnow);
         }
         if (!hasPowderSnow) {
             return !(entity instanceof LivingEntity)
@@ -624,6 +842,10 @@ public final class ExplosionEntityStage {
         applyEntity = null;
         clearExposureDedup();
         groupSize = 0;
+        tntSampleSize = 0;
+        java.util.Arrays.fill(GROUP_HAS_KEY, false);
+        java.util.Arrays.fill(GROUP_SHARED_READY, false);
+        java.util.Arrays.fill(GROUP_SHARED_DELTA, null);
     }
 
     /** Test/cleanup hook: drops the per-blast exposure dedup scratch. */

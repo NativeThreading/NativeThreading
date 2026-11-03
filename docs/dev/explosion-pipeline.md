@@ -65,18 +65,24 @@
   26.3 只会通过三类方块影响形状——液体(要求 LivingEntity)、细雪(要求上述条件)、
   scaffolding(只读实体脚部 Y 与 `isDescending`);这三者对它们都只依赖
   `(AABB, feetY, isDescending)`。因此 `getSeenPercent` 对相同 key 的实体逐位相同,
-  每发爆炸按 key 复用一次 live 采样(上限 8 组,见 `EXPOSURE_DEDUP_CAPACITY`)。
+  每发爆炸按 key 复用一次 live 采样(通用表上限 8 组,见 `EXPOSURE_DEDUP_CAPACITY`)。
   TNT 单点堆积/物品堆这类大量同位置受害者的场景,曝光调用从 O(n)/发降到 O(1)/发。
+  精确类 `PrimedTnt` 走 **单表快路径**:它的碰撞上下文只与位置相关,且 AABB 是脚部坐标的
+  纯函数(固定 0.98 尺寸,`eyeY == feetY`),所以 key 只需 `(feet xyz, 旧 delta xyz)`;
+  同一张表同时缓存 live 曝光和绑定好的分组槽位(上限 16,见 `TNT_SAMPLE_CAPACITY`),
+  省掉"通用 dedup 查表 + 分组查表"两次线性查找(93k TNT 堆 JFR 里 dedup 查表占 19.8%)。
   同时 `PrimedTnt#hurtServer` 是 `final` 且恒返回 false(无副作用),
   在 worker 路径允许的 Tier A/B 伤害计算器实体钩子继承自默认纯实现的前提下,
   纯 TNT 受害者的整段伤害计算/调用被跳过(仅保留可观察的击退);
   物品/落方块/矿车等有真实伤害副作用的非生存实体不适用。
 - **分组捕获(P2-C)**: 精确 `PrimedTnt` 类、伤害已省略、live 路径且 exposure 已采样的实体
-  若捕获值 `(feetX, feetY, feetZ, eyeY, exposure)` 完全相同,则共享一个计算单元
-  (一个 snapshot / 一个 worker 任务 / 一个 result);组表上限 16,超出即回落为独立单元。
+  若捕获值 `(feetX, feetY, feetZ, eyeY, exposure, 旧 deltaX/Y/Z)` 完全相同,则共享一个计算
+  单元(一个 snapshot / 一个 worker 任务 / 一个 result);组表上限 16,超出即回落为独立单元。
+  旧 deltaMovement 必须进入 key,因为 apply 现在把 vanilla `push` 的最终结果
+  `oldDelta.add(kb)` 按组算一次并共享:只有旧值相同,每成员的最终 delta 才逐位一致。
   捕获仍按 vanilla `getEntities` 顺序把**每个受害者**记进 refs 与 `unitOfVictim`,
   所以实体枚举顺序和可见性不变,只是计算去重。分组等价性依赖:精确类(无 onExplosionHit
-  覆写)、伤害省略(§2.1 上一条)、live 预置曝光、以及 5 个捕获值全等 ⇒
+  覆写)、伤害省略(§2.1 上一条)、live 预置曝光、以及上述捕获值全等 ⇒
   `computeEntityDamage` 输出逐位相同。子类/物品/落方块等全部仍走逐实体单元。
 
 ### 2.2 计算(worker,纯值)
@@ -101,12 +107,14 @@
 
 - `ExplosionEntityApplication` 把 worker 结果写回实体:伤害、击退、`hitPlayers`。
   所有世界/实体修改都只发生在这一层。
-- 分组单元(§2.1)的 apply 只做**逐受害者的有序 push**:按捕获顺序遍历 refs、每个实体
-  `push(kbX,kbY,kbZ)` 恰好一次(`push(double,double,double)` 与 vanilla
-  `pushFromExplosion(Vec3)` 的 finite 检查/写入语义相同,但省掉 Vec3 分配);
+- 分组单元(§2.1)的 apply 只做**逐受害者的有序击退**:按捕获顺序遍历 refs,每个实体
+  恰好收到一次 vanilla `push`。组 key 含旧 deltaMovement,apply 每组建一次
+  `newDelta = oldDelta.add(kb)`(与 `Entity#push(double,double,double)` 的
+  finite 过滤 + `setDeltaMovement` + `needsSync = true` 语义相同),随后对每个成员
+  `setDeltaMovement(shared)` + `needsSync = true`;`shared` 是同一不可变 `Vec3`,
+  push 的调用顺序和次数(逐受害者)与 vanilla hurtEntities 完全一致。
   hurt/bookkeep/onExplosionHit 对精确 `PrimedTnt` 受害者都是已证明的 vanilla no-op,
-  因此不再调用。push 的调用顺序和次数与 vanilla hurtEntities 完全一致;
-  非组单元继续走 `ExplosionEntityApplication`(伤害/击退/记账/回调)。
+  因此不再调用;非组单元继续走 `ExplosionEntityApplication`(伤害/击退/记账/回调)。
 - 实体段 worker 失败时用捕获好的快照在主线程串行计算,不重跑 vanilla;只有**捕获阶段**失败
   (没有可用快照)才返回 false,由 mixin 放行原版 `hurtEntities`。捕获/计算不消费 RNG,
   因此这条降级不影响随机序列。
