@@ -87,21 +87,37 @@
 
 ### 2.2 计算(worker,纯值)
 
-- **方块段** `ExplosionBlockStage.compute`:先在主线程按原版顺序从 `level.random` 预生成全部
+- **方块段** `ExplosionBlockStage.begin`:先在主线程按原版顺序从 `level.random` 预生成全部
   1352 条射线的功率(复用 `RAY_POWERS_CACHE`),再在 worker 上追踪射线写 dense BitSet;
   worker 的 DDA 只读捕获好的盒表(视图外格子按 AIR,与 flat view 越界语义一致),不调用任何
   方块/level API;worker 失败就用同一份已画数据在主线程串行重追踪——不重跑 vanilla,不重画 RNG。
-  最后把 BitSet 折叠成 `List<BlockPos>`,并把 `WorldReadViewImpl`(只读方块/碰撞快照)显式返回给实体段。
-- **实体段** `ExplosionEntityStage.apply`:worker 上算伤害、击退与曝光度
+  加入口不阻塞,返回 `Pending`;`Pending.join()` 才把 BitSet 折叠成 `List<BlockPos>` 并把
+  `WorldReadViewImpl`(只读方块/碰撞快照)显式交给实体段。
+- **实体段** `ExplosionEntityStage.capture` / `finish`:capture 在主线程产出受害者快照;
+  finish 在 worker 上算伤害、击退与曝光度
   (`ExplosionEntityDamageComputer` 用原始数组快照;`ExplosionExposureComputer` 对 flat view
   做与原版 `getSeenPercent` 相同的采样)。worker 不碰 RNG、不碰活对象。
+
+#### 2.2.1 方块 worker 与实体捕获的相位重叠
+
+`ExplosionBlockStage.begin` 只捕获 + 提交射线 worker,mixin 把 `Pending` 存进
+`@Unique pendingBlockStage`,并把 `Pending.blocks()`(懒视图)交给 vanilla;真正的 join 发生在
+`hurtEntities` HEAD:**先**跑实体段捕获(主线程、只读),**再** join 方块段。
+
+- 为什么合法:实体捕获不依赖方块段结果(只读 flat view / 实体),两者都是同一发爆炸内
+  相互独立的只读工作;不是跨爆炸批处理,也没有改变任何写、回调或 vanilla 的可见顺序
+  (方块列表在 `interactWithBlocks` / `createFire` / `explode().size()` 之前就已 join)。
+- 懒视图 `blocks()` 对任何提前访问者(包括其他 mod 注入)同步 join,并支持 `Util.shuffle`
+  的原地 `set`;因此即使有第三方提前读列表也只是提前 join,不会读到未完成结果。
+- 收益:方块 worker 的派发/唤醒延迟(实测 62µs/发)被实体捕获(实测 377µs/发)遮住,
+  主线程 join 等待从 62µs/发 降到 ~2µs/发(16,384 TNT 链式堆,`/nt explosion stats`)。
+- 失败/配置变化路径:worker 失败仍在 join 时用已捕获 flat view 主线程串行重追(不重画 RNG);
+  若 `hurtEntities` 时配置或档位已变化,mixin 先 join 再放行 vanilla。
 - **空域曝光快速判定(P2)**: 采样前先看"实体 AABB + 空上下文采样偏移 + 爆心"的保守包围盒,
   若其中 flat 盒表全空,则 27 条采样必然全部 miss,直接返回 `1.0F`(原版 hits/count 恒等于
   1.0F,逐位一致);否则回退逐射线采样。包围盒访问格数上限 128 格,超过(大实体贴近爆炸盒
   边缘)直接走精确射线,避免快速判定本身比 27 条射线更慢。worker 侧常数优化,不改变结果。
-- 可选宽相索引 `AabbIndex`(默认关):per-section SoA AABB 索引替代逐实体
-  `getBoundingBox()` 扫描,顺序约束由 `EntitySectionIndexMixin` / `EntityBoundingBoxIndexMixin` /
-  `ServerLevelIndexMixin` 维护;校验模式 `-Dnt.aabbIndex.verify=true` 逐实体对照 vanilla 查询。
+
 
 ### 2.3 应用(主线程)
 
@@ -137,7 +153,6 @@
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | true | 并行爆炸总开关 |
-| `aabbIndex` | false | 实体宽相 AABB 索引(实验,默认关) |
 
 ```
 /nt explosion                    当前状态
@@ -173,7 +188,6 @@
    `ChunkGridCacheReloadGameTest` 覆盖区块卸载/重载后的 ChunkGrid 缓存复用:先证明 cache hit
   能看到同 chunk 对象的活编辑(C/P 阶段),再让 rig 所在 chunk 卸载、重载并重建资源,同矩形爆炸
   必须保持 vanilla 一致性(修复前陈旧 grid 会把半径 8 爆炸炸出黑曜石破坏)。
-- `-Dnt.aabbIndex.verify=true`:索引开启时逐实体对照 vanilla 空间查询(等价门)。
 
 ## 6. 相关文档
 

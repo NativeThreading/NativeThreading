@@ -42,10 +42,13 @@ public final class ExplosionStats {
 
     private ExplosionStats() {}
 
-    static void recordBlockStage(long captureNanos, long workerNanos) {
+    /** {@code workerJoinNanos} is the time the main thread spent in the
+     *  deferred block-stage join (the worker phase itself overlaps the entity
+     *  capture, so its total span is not on the main thread's critical path). */
+    static void recordBlockStage(long captureNanos, long workerJoinNanos) {
         BLOCK_BLASTS.increment();
         BLOCK_CAPTURE_NANOS.add(captureNanos);
-        BLOCK_WORKER_NANOS.add(workerNanos);
+        BLOCK_WORKER_NANOS.add(workerJoinNanos);
     }
 
     static void recordBlockCaptureBreakdown(long rngNanos, long fillNanos,
@@ -141,7 +144,7 @@ public final class ExplosionStats {
                         - BLOCK_FILL_NANOS.sum() - BLOCK_BOXES_NANOS.sum()
                         - BLOCK_TIER_NANOS.sum(), blockBlasts)));
         lines.add(String.format(
-                "time: block capture=%.1fus worker=%.1fus | entity capture=%.1fus worker=%.1fus apply=%.1fus",
+                "time: block capture=%.1fus workerJoin=%.1fus | entity capture=%.1fus worker=%.1fus apply=%.1fus",
                 avgMicros(BLOCK_CAPTURE_NANOS.sum(), blockBlasts),
                 avgMicros(BLOCK_WORKER_NANOS.sum(), blockBlasts),
                 avgMicros(ENTITY_CAPTURE_NANOS.sum(), entityBlasts),

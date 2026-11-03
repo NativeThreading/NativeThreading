@@ -149,11 +149,57 @@ public final class ExplosionEntityStage {
 
     private ExplosionEntityStage() {}
 
-    /** Applies damage and knockback for this explosion. Returns true when the
-     *  parallel path handled it (the caller then cancels vanilla
-     *  hurtEntities). */
-    public static boolean apply(ExplosionContext ctx, WorldReadViewImpl worldView) {
-        if (ctx.radius() < 1.0E-5F) return true;
+    /**
+     * Capture outcome for one blast. Main-thread only: capture and finish both run
+     * on the server thread, and the captured snapshots point at the stage's
+     * per-blast scratch arrays, so a pending capture must be finished (or
+     * discarded) before the next blast starts.
+     */
+    public static final class Pending {
+
+        private final List<ExplosionEntityDamageComputer.EntityDamageSnapshot> units;
+        private final Entity[] refs;
+        private final int refCount;
+        private final int[] unitOfVictim;
+        private final boolean[] unitIsGroup;
+        private final int liveVictims;
+        private final int dedupHits;
+        private final long captureNanos;
+        private final boolean handledEmpty;
+
+        private Pending(List<ExplosionEntityDamageComputer.EntityDamageSnapshot> units,
+                        Entity[] refs, int refCount, int[] unitOfVictim, boolean[] unitIsGroup,
+                        int liveVictims, int dedupHits, long captureNanos, boolean handledEmpty) {
+            this.units = units;
+            this.refs = refs;
+            this.refCount = refCount;
+            this.unitOfVictim = unitOfVictim;
+            this.unitIsGroup = unitIsGroup;
+            this.liveVictims = liveVictims;
+            this.dedupHits = dedupHits;
+            this.captureNanos = captureNanos;
+            this.handledEmpty = handledEmpty;
+        }
+
+        private static Pending handledEmpty(long captureNanos) {
+            return new Pending(List.of(), EMPTY_ENTITY_REFS, 0, EMPTY_UNIT_MAP, EMPTY_GROUP_MAP,
+                    0, 0, captureNanos, true);
+        }
+    }
+
+    private static final Entity[] EMPTY_ENTITY_REFS = new Entity[0];
+    private static final int[] EMPTY_UNIT_MAP = new int[0];
+    private static final boolean[] EMPTY_GROUP_MAP = new boolean[0];
+
+    /**
+     * Main-thread capture of this blast's victims. Returns {@code null} when the
+     * capture itself failed and vanilla {@code hurtEntities} must run; a non-null
+     * pending either carries captured snapshots or marks the blast as handled with
+     * nothing to damage. The capture does not depend on the block stage's worker
+     * result, so it can run while that worker phase is still in flight.
+     */
+    public static Pending capture(ExplosionContext ctx, WorldReadViewImpl worldView) {
+        if (ctx.radius() < 1.0E-5F) return Pending.handledEmpty(0L);
         // Diagnostics: a blast that never reaches the capture path (e.g. no
         // victims in range) must not report the previous blast's last values.
         ENTITY_LAST_VICTIMS = 0;
@@ -169,9 +215,6 @@ public final class ExplosionEntityStage {
         int z1 = Mth.floor(ctx.center().z + doubleRadius + 1.0);
 
         final float dr = doubleRadius;
-        final double centerX = ctx.center().x;
-        final double centerY = ctx.center().y;
-        final double centerZ = ctx.center().z;
         final long captureStart = System.nanoTime();
         CapturedDamage captured;
         try {
@@ -182,27 +225,44 @@ public final class ExplosionEntityStage {
             ++ENTITY_FALLBACKS;
             ExplosionStats.recordEntitySerialFallback();
             LOGGER.error("Explosion entity capture failed; falling back to vanilla", e);
-            return false;
+            return null;
         }
         final long captureNanos = System.nanoTime() - captureStart;
-        List<ExplosionEntityDamageComputer.EntityDamageSnapshot> units = captured.units();
-        Entity[] refs = captured.refs();
-        final int refCount = captured.refCount();
-        ENTITY_LAST_UNITS = units.size();
-        ENTITY_LAST_VICTIMS = refCount;
-        if (refCount == 0) {
+        if (captured.refCount() == 0) {
             ExplosionStats.recordEntityStage(captureNanos, 0L, 0L, 0, 0, 0, 0, 0L);
-            return true;
+            return Pending.handledEmpty(captureNanos);
         }
-        int[] unitOfVictim = captured.unitOfVictim();
-        boolean[] unitIsGroup = captured.unitIsGroup();
+        ENTITY_LAST_UNITS = captured.units().size();
+        ENTITY_LAST_VICTIMS = captured.refCount();
+        return new Pending(captured.units(), captured.refs(), captured.refCount(),
+                captured.unitOfVictim(), captured.unitIsGroup(),
+                captured.liveVictims(), captured.dedupHits(), captureNanos, false);
+    }
+
+    /**
+     * Computes and applies the captured damage. Returns true when the parallel
+     * path handled the blast (the caller then cancels vanilla
+     * {@code hurtEntities}); a {@code null} capture is a vanilla fallback and is
+     * not passed here.
+     */
+    public static boolean finish(Pending pending, WorldReadViewImpl worldView, ExplosionContext ctx) {
+        if (pending.handledEmpty) return true;
+        List<ExplosionEntityDamageComputer.EntityDamageSnapshot> units = pending.units;
+        Entity[] refs = pending.refs;
+        final int refCount = pending.refCount;
+        int[] unitOfVictim = pending.unitOfVictim;
+        boolean[] unitIsGroup = pending.unitIsGroup;
+        final float doubleRadius = ctx.radius() * 2.0F;
+        final double centerX = ctx.center().x;
+        final double centerY = ctx.center().y;
+        final double centerZ = ctx.center().z;
         List<ExplosionEntityDamageComputer.EntityDamageResult> results;
         final long workerStart = System.nanoTime();
         try {
             ++ENTITY_WORKER_BATCHES;
             results = NtWorker.mapBatched(NtThreadPool.getPool("Explosion"), units,
                     snapshot -> ExplosionEntityDamageComputer.computeEntityDamage(
-                            snapshot, centerX, centerY, centerZ, dr, worldView),
+                            snapshot, centerX, centerY, centerZ, doubleRadius, worldView),
                     NtWorker.autoBatchSize(units.size()), 5);
         } catch (RuntimeException e) {
             // Workers failed — the units captured on the main thread are still
@@ -214,15 +274,15 @@ public final class ExplosionEntityStage {
             results = new ArrayList<>(units.size());
             for (int i = 0; i < units.size(); i++) {
                 results.add(ExplosionEntityDamageComputer.computeEntityDamage(
-                        units.get(i), centerX, centerY, centerZ, dr, worldView));
+                        units.get(i), centerX, centerY, centerZ, doubleRadius, worldView));
             }
         }
         final long workerNanos = System.nanoTime() - workerStart;
         final long applyStart = System.nanoTime();
         applyCaptureResults(results, refs, refCount, unitOfVictim, unitIsGroup, ctx);
         final long applyNanos = System.nanoTime() - applyStart;
-        ExplosionStats.recordEntityStage(captureNanos, workerNanos, applyNanos,
-                refCount, captured.liveVictims(), captured.dedupHits(),
+        ExplosionStats.recordEntityStage(pending.captureNanos, workerNanos, applyNanos,
+                refCount, pending.liveVictims, pending.dedupHits,
                 units.size(), ENTITY_LAST_GROUPED_VICTIMS);
 
         logEntityPathCounters();

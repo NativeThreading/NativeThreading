@@ -46,8 +46,39 @@ public final class NtWorker {
                 results.set(slot, mapper.apply(tasks.get(slot)));
             });
         }
-        executePhase(executor, work, timeoutSeconds);
-        return results;
+        return submitPhase(executor, work, timeoutSeconds, results).join();
+    }
+
+    /**
+     * Submits the same one-task-per-item phase as {@link #mapEach} but does not
+     * wait for it. The caller can run independent main-thread work and only then
+     * call {@link Phase#join()}.
+     *
+     * <p>Use this when a phase's worker computation is small relative to a
+     * capture that must happen before the result is consumed: joining later hides
+     * the pool's dispatch/wake-up latency behind that capture instead of adding
+     * it to the main thread's critical path. The phase still belongs to exactly
+     * one explosion and one task kind; the work is never shared across blasts.</p>
+     *
+     * @return a handle whose {@link Phase#join()} blocks like {@code mapEach}
+     */
+    public static <T, R> Phase<R> mapEachAsync(
+            ExecutorService executor, List<T> tasks,
+            Function<T, R> mapper, int timeoutSeconds) {
+
+        int n = tasks.size();
+        List<R> results = new ArrayList<>(Collections.nCopies(n, null));
+        if (n == 0) return new Phase<>(results, new CountDownLatch(0),
+                new AtomicReference<>(), List.of(), timeoutSeconds);
+
+        List<Runnable> work = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            final int slot = i;
+            work.add(() -> {
+                results.set(slot, mapper.apply(tasks.get(slot)));
+            });
+        }
+        return submitPhase(executor, work, timeoutSeconds, results);
     }
 
     /**
@@ -98,8 +129,7 @@ public final class NtWorker {
                 }
             });
         }
-        executePhase(executor, work, timeoutSeconds);
-        return results;
+        return submitPhase(executor, work, timeoutSeconds, results).join();
     }
 
     static int computeWorkers(int itemCount) {
@@ -112,7 +142,41 @@ public final class NtWorker {
         return Math.max(1, (itemCount + workers - 1) / workers);
     }
 
-    private static void executePhase(ExecutorService executor, List<Runnable> work, int timeoutSeconds) {
+    /** A submitted phase that has not necessarily finished yet. */
+    public static final class Phase<R> {
+
+        private final List<R> results;
+        private final CountDownLatch completion;
+        private final AtomicReference<Throwable> firstError;
+        private final List<Future<?>> submitted;
+        private final int timeoutSeconds;
+        private boolean joined;
+
+        private Phase(List<R> results, CountDownLatch completion,
+                      AtomicReference<Throwable> firstError, List<Future<?>> submitted,
+                      int timeoutSeconds) {
+            this.results = results;
+            this.completion = completion;
+            this.firstError = firstError;
+            this.submitted = submitted;
+            this.timeoutSeconds = timeoutSeconds;
+        }
+
+        /**
+         * Waits for the phase, cancelling outstanding work on timeout, interruption
+         * or worker failure, and rethrows the first failure as {@code mapEach}
+         * would. A phase may be joined exactly once.
+         */
+        public List<R> join() {
+            if (joined) throw new IllegalStateException("phase joined twice");
+            joined = true;
+            finishPhase(completion, firstError, submitted, timeoutSeconds);
+            return results;
+        }
+    }
+
+    private static <R> Phase<R> submitPhase(ExecutorService executor, List<Runnable> work,
+                                            int timeoutSeconds, List<R> results) {
         CountDownLatch completion = new CountDownLatch(work.size());
         AtomicReference<Throwable> firstError = new AtomicReference<>();
         List<Future<?>> submitted = new ArrayList<>(work.size());
@@ -125,7 +189,12 @@ public final class NtWorker {
                 completion.countDown();
             }
         }
+        return new Phase<>(results, completion, firstError, submitted, timeoutSeconds);
+    }
 
+    private static void finishPhase(CountDownLatch completion,
+                                    AtomicReference<Throwable> firstError,
+                                    List<Future<?>> submitted, int timeoutSeconds) {
         boolean interrupted = false;
         boolean completed = false;
         try {

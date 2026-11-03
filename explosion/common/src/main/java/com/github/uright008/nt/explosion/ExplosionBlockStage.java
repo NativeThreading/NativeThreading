@@ -121,7 +121,16 @@ public final class ExplosionBlockStage {
         return !overridesExplosionCallbacks(source.getClass());
     }
 
-    public static Result compute(ExplosionContext ctx, ChunkGrid chunkGrid) {
+    /** Starts the block stage and submits its worker phase without waiting for it.
+     *
+     * <p>The caller may perform independent main-thread work (the entity capture)
+     * before calling {@link Pending#join()}; that hides the worker pool's dispatch
+     * and wake-up latency behind work the main thread had to do anyway. The phase
+     * is still per-explosion and homogeneous (ray tracing only), and
+     * {@link Pending#blocks()} is a lazy view that joins on first access, so any
+     * consumer of the returned block list observes a fully joined result.</p>
+     */
+    public static Pending begin(ExplosionContext ctx, ChunkGrid chunkGrid) {
         final long captureStart = System.nanoTime();
         List<ExplosionRayParams.RayParam> rays = ExplosionRayParams.RAY_PARAMS;
         int rayCount = rays.size();
@@ -249,62 +258,172 @@ public final class ExplosionBlockStage {
         final double centerX = ctx.center().x, centerY = ctx.center().y, centerZ = ctx.center().z;
         final int worldMinY = ctx.level().getMinY(), worldMaxY = ctx.level().getMaxY();
         final float radius = ctx.radius();
-        BitSet grid = new BitSet(gridSize);
         final long captureNanos = System.nanoTime() - captureStart;
-        final long workerStart = System.nanoTime();
-        try {
-            List<BitSet> workerGrids = NtWorker.mapEach(NtThreadPool.getPool("Explosion"),
-                    ranges, range -> {
-                        for (int i = range.start; i < range.end; i++)
-                            traceRay(rays.get(i), i, range.grid, minX, minY, minZ, maxX, maxY, maxZ,
-                                    worldView, strideY, strideZ, pow[i], radius,
-                                    centerX, centerY, centerZ, worldMinY, worldMaxY,
-                                    resistanceCalc, explodeDecider,
-                                    entityResistanceDeltas, entityExplodeDecisions);
-                        return range.grid;
-                    }, 5);
-            for (BitSet wg : workerGrids) grid.or(wg);
-        } catch (RuntimeException e) {
-            // Workers failed — recompute serially with the already-drawn ray
-            // powers instead of falling back to vanilla. A vanilla fallback
-            // would draw the 1352 nextFloat values AGAIN, advancing level
-            // random twice (2724 steps vs vanilla's 1352) and shifting every
-            // later RNG consumer (block drops, fire placement, shuffle).
-            // Serial retrace costs the same as vanilla's own main-thread
-            // pass and never re-draws the RNG. The captured tables are just as
-            // valid serially — they never depended on the worker threads.
-            LOGGER.error("Explosion ray workers failed; tracing rays serially", e);
-            ExplosionStats.recordBlockSerialFallback();
-            for (int i = 0; i < rayCount; i++)
-                traceRay(rays.get(i), i, grid, minX, minY, minZ, maxX, maxY, maxZ,
-                        worldView, strideY, strideZ, pow[i], radius,
-                        centerX, centerY, centerZ, worldMinY, worldMaxY,
-                        resistanceCalc, explodeDecider,
-                        entityResistanceDeltas, entityExplodeDecisions);
-        }
-        final long workerNanos = System.nanoTime() - workerStart;
+        NtWorker.Phase<BitSet> worker = NtWorker.mapEachAsync(NtThreadPool.getPool("Explosion"),
+                ranges, range -> {
+                    for (int i = range.start; i < range.end; i++)
+                        traceRay(rays.get(i), i, range.grid, minX, minY, minZ, maxX, maxY, maxZ,
+                                worldView, strideY, strideZ, pow[i], radius,
+                                centerX, centerY, centerZ, worldMinY, worldMaxY,
+                                resistanceCalc, explodeDecider,
+                                entityResistanceDeltas, entityExplodeDecisions);
+                    return range.grid;
+                }, 5);
+        return new Pending(worker, worldView, rayPowers, flatBlocks, minX, minY, minZ, maxX, maxY, maxZ,
+                strideY, strideZ, gridSize, rngNanos, fillNanos, boxesNanos, tierNanos,
+                captureNanos, entityResistanceDeltas, entityExplodeDecisions,
+                rays, pow, radius, centerX, centerY, centerZ, worldMinY, worldMaxY,
+                resistanceCalc, explodeDecider);
+    }
 
-        List<BlockPos> result = new ArrayList<>(gridSize);
-        for (int z = minZ; z <= maxZ; z++) {
-            int zOff = (z - minZ) * strideZ;
-            for (int y = minY; y <= maxY; y++) {
-                int yzOff = zOff + (y - minY) * strideY;
-                for (int x = minX; x <= maxX; x++)
-                    if (grid.get(yzOff + (x - minX)))
-                        result.add(new BlockPos(x, y, z));
+    /**
+     * Outcome of {@link #begin}. Main-thread only: a blast is captured, started
+     * and joined by the server thread, and the pending result is never shared.
+     */
+    public static final class Pending {
+
+        private final NtWorker.Phase<BitSet> worker;
+        private final WorldReadViewImpl worldView;
+        private final float[] rayPowers;
+        private final BlockState[] flatBlocks;
+        private final int minX, minY, minZ, maxX, maxY, maxZ;
+        private final int strideY, strideZ, gridSize;
+        private final long rngNanos, fillNanos, boxesNanos, tierNanos, captureNanos;
+        private final float[] entityResistanceDeltas;
+        private final boolean[] entityExplodeDecisions;
+        private final List<ExplosionRayParams.RayParam> rays;
+        private final float[] pow;
+        private final float radius;
+        private final double centerX, centerY, centerZ;
+        private final int worldMinY, worldMaxY;
+        private final ResistanceCalculator resistanceCalc;
+        private final BlockExplodeDecider explodeDecider;
+        private Result result;
+
+        private Pending(NtWorker.Phase<BitSet> worker, WorldReadViewImpl worldView,
+                        float[] rayPowers, BlockState[] flatBlocks,
+                        int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                        int strideY, int strideZ, int gridSize,
+                        long rngNanos, long fillNanos, long boxesNanos, long tierNanos,
+                        long captureNanos,
+                        float[] entityResistanceDeltas, boolean[] entityExplodeDecisions,
+                        List<ExplosionRayParams.RayParam> rays, float[] pow, float radius,
+                        double centerX, double centerY, double centerZ,
+                        int worldMinY, int worldMaxY,
+                        ResistanceCalculator resistanceCalc, BlockExplodeDecider explodeDecider) {
+            this.worker = worker;
+            this.worldView = worldView;
+            this.rayPowers = rayPowers;
+            this.flatBlocks = flatBlocks;
+            this.minX = minX;
+            this.minY = minY;
+            this.minZ = minZ;
+            this.maxX = maxX;
+            this.maxY = maxY;
+            this.maxZ = maxZ;
+            this.strideY = strideY;
+            this.strideZ = strideZ;
+            this.gridSize = gridSize;
+            this.rngNanos = rngNanos;
+            this.fillNanos = fillNanos;
+            this.boxesNanos = boxesNanos;
+            this.tierNanos = tierNanos;
+            this.captureNanos = captureNanos;
+            this.entityResistanceDeltas = entityResistanceDeltas;
+            this.entityExplodeDecisions = entityExplodeDecisions;
+            this.rays = rays;
+            this.pow = pow;
+            this.radius = radius;
+            this.centerX = centerX;
+            this.centerY = centerY;
+            this.centerZ = centerZ;
+            this.worldMinY = worldMinY;
+            this.worldMaxY = worldMaxY;
+            this.resistanceCalc = resistanceCalc;
+            this.explodeDecider = explodeDecider;
+        }
+
+        public WorldReadViewImpl worldView() {
+            return worldView;
+        }
+
+        /**
+         * Lazy block list: vanilla stores the return value of
+         * {@code calculateExplodedPositions} and only reads it after
+         * {@code hurtEntities}, so the join happens behind the entity capture.
+         * Any earlier reader (e.g. another mod's injection) transparently joins
+         * first, preserving ordering.
+         */
+        public List<BlockPos> blocks() {
+            return new Blocks();
+        }
+
+        /** Lazy, mutable view of the joined list ({@code Util.shuffle} shuffles it
+         *  in place after {@code hurtEntities}). Any access joins the phase first. */
+        private final class Blocks extends java.util.AbstractList<BlockPos> {
+            private List<BlockPos> delegate() {
+                return join().blocks();
             }
+            @Override public BlockPos get(int index) { return delegate().get(index); }
+            @Override public int size() { return delegate().size(); }
+            @Override public BlockPos set(int index, BlockPos element) { return delegate().set(index, element); }
+            @Override public void add(int index, BlockPos element) { delegate().add(index, element); }
+            @Override public BlockPos remove(int index) { return delegate().remove(index); }
         }
 
-        // Workers have joined; hand the buffers back for reuse.
-        FLAT_BLOCKS_CACHE.set(flatBlocks);
-        SHAPE_BOXES_CACHE.set(worldView.shapeBoxes());
-        RAY_POWERS_CACHE.set(rayPowers);
-        if (entityResistanceDeltas != null) ENTITY_RESISTANCE_DELTAS_CACHE.set(entityResistanceDeltas);
-        if (entityExplodeDecisions != null) ENTITY_EXPLODE_DECISIONS_CACHE.set(entityExplodeDecisions);
+        public Result join() {
+            if (result == null) result = finish();
+            return result;
+        }
 
-        ExplosionStats.recordBlockCaptureBreakdown(rngNanos, fillNanos, boxesNanos, tierNanos);
-        ExplosionStats.recordBlockStage(captureNanos, workerNanos);
-        return new Result(result, worldView);
+        private Result finish() {
+            final long joinStart = System.nanoTime();
+            BitSet grid = new BitSet(gridSize);
+            try {
+                List<BitSet> workerGrids = worker.join();
+                for (BitSet wg : workerGrids) grid.or(wg);
+            } catch (RuntimeException e) {
+                // Workers failed — recompute serially with the already-drawn ray
+                // powers instead of falling back to vanilla. A vanilla fallback
+                // would draw the 1352 nextFloat values AGAIN, advancing level
+                // random twice (2724 steps vs vanilla's 1352) and shifting every
+                // later RNG consumer (block drops, fire placement, shuffle).
+                // Serial retrace costs the same as vanilla's own main-thread
+                // pass and never re-draws the RNG. The captured tables are just
+                // as valid serially — they never depended on the worker threads.
+                LOGGER.error("Explosion ray workers failed; tracing rays serially", e);
+                ExplosionStats.recordBlockSerialFallback();
+                for (int i = 0; i < rays.size(); i++)
+                    traceRay(rays.get(i), i, grid, minX, minY, minZ, maxX, maxY, maxZ,
+                            worldView, strideY, strideZ, pow[i], radius,
+                            centerX, centerY, centerZ, worldMinY, worldMaxY,
+                            resistanceCalc, explodeDecider,
+                            entityResistanceDeltas, entityExplodeDecisions);
+            }
+            final long workerNanos = System.nanoTime() - joinStart;
+
+            List<BlockPos> result = new ArrayList<>(gridSize);
+            for (int z = minZ; z <= maxZ; z++) {
+                int zOff = (z - minZ) * strideZ;
+                for (int y = minY; y <= maxY; y++) {
+                    int yzOff = zOff + (y - minY) * strideY;
+                    for (int x = minX; x <= maxX; x++)
+                        if (grid.get(yzOff + (x - minX)))
+                            result.add(new BlockPos(x, y, z));
+                }
+            }
+
+            // Workers have joined; hand the buffers back for reuse.
+            FLAT_BLOCKS_CACHE.set(flatBlocks);
+            SHAPE_BOXES_CACHE.set(worldView.shapeBoxes());
+            RAY_POWERS_CACHE.set(rayPowers);
+            if (entityResistanceDeltas != null) ENTITY_RESISTANCE_DELTAS_CACHE.set(entityResistanceDeltas);
+            if (entityExplodeDecisions != null) ENTITY_EXPLODE_DECISIONS_CACHE.set(entityExplodeDecisions);
+
+            ExplosionStats.recordBlockCaptureBreakdown(rngNanos, fillNanos, boxesNanos, tierNanos);
+            ExplosionStats.recordBlockStage(captureNanos, workerNanos);
+            return new Result(result, worldView);
+        }
     }
 
     /** Per-cell resistance delta {@code (adjustedRes + 0.3F) * 0.3F} for an
