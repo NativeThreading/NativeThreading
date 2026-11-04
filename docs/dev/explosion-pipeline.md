@@ -15,9 +15,12 @@
 
 - `ExplosionContext`(record)在主线程把 mixin 的 shadow 字段打包成一次爆炸的不可变输入;
   BlockStage / EntityStage 都是它的纯函数。
-- `ExplosionEligibility` 分三档:Tier A(`ExplosionDamageCalculator`)、
-  Tier B(`EntityBasedExplosionDamageCalculator`)允许并行;Tier C(mod 自定义计算器)与
-  配置关闭时直接走原版。
+- `ExplosionEligibility` 分四档:Tier A(`ExplosionDamageCalculator`)、
+  Tier B(`EntityBasedExplosionDamageCalculator`)、Tier D(`AbstractWindCharge.EXPLOSION_DAMAGE_CALCULATOR`
+  单例 + 活体 source,即蓄风死亡爆炸)允许并行;Tier C(mod 自定义计算器)与
+  配置关闭时直接走原版。Tier D 只按单例身份匹配:BreezeWindCharge 用同一单例但 source 是
+  弹射物,单发实体工作量小、方块段派发延迟藏不进实体捕获,当前保持原版;datapack `explode`
+  效果新建的 `SimpleExplosionDamageCalculator` 仍是 Tier C。
 - 方块段在触碰世界**之前**调用 `ExplosionVisibilitySnapshot.begin(...)`,记录当前尚未加载的
   区块;捕获阶段据此跳过这些区块里的实体,与原版"看不到自己这一发才加载的区块"一致。
 
@@ -85,6 +88,21 @@
   覆写)、伤害省略(§2.1 上一条)、live 预置曝光、以及上述捕获值全等 ⇒
   `computeEntityDamage` 输出逐位相同。子类/物品/落方块等全部仍走逐实体单元。
 
+- **Tier D 方块规则(蓄风死亡爆炸)**: `WindChargeExplosionRules` 在主线程从
+  `AbstractWindCharge.EXPLOSION_DAMAGE_CALCULATOR` 单例捕获三件事:`shouldBlockExplode`
+  常量、immune tag 方块集合、以及计算器是否退化为默认阻力规则
+  (`SimpleExplosionDamageCalculator` 的 immune tag 在类初始化时读取,之后不再变化;
+  必须镜像实例,不能重新读 tag)。Simple 语义与默认不同:immune tag 存在时,只有 tag
+  方块消耗 `(3600000.0F + 0.3F) * 0.3F`,其余格子零消耗;tag 缺失时退回默认阻力规则
+  (直接复用 Tier A 的 `DEFAULT_RESISTANCE_CALC`);tag 为空时所有格子零消耗。
+  worker 只拿到捕获的 `Block[]` 做身份比较,不碰注册表/level/calculator(T2)。缓存是
+  无世界依赖的单例镜像(不含 `ServerLevel`,不适用 C2),volatile 发布后只读。
+- **业务形状(为什么值得并行)**: 蓄风死亡爆炸在 `LivingEntity.remove` 的
+  `super.remove()` **之前**触发,此时同一 tick 里尚未移除的尸体仍会被 `getEntities`
+  查询到;N 只同 tick 死亡时单发受害者数逐发递减,总受害者实例是 Θ(N²)。平行化消掉的是
+  每发内部的方块射线与曝光计算;受害者快照捕获/应用仍在主线程,是这条 workload 的
+  主线程上界(见 `benchmarks/` 的后续基准)。
+
 ### 2.2 计算(worker,纯值)
 
 - **方块段** `ExplosionBlockStage.begin`:先在主线程按原版顺序从 `level.random` 预生成全部
@@ -97,6 +115,9 @@
   finish 在 worker 上算伤害、击退与曝光度
   (`ExplosionEntityDamageComputer` 用原始数组快照;`ExplosionExposureComputer` 对 flat view
   做与原版 `getSeenPercent` 相同的采样)。worker 不碰 RNG、不碰活对象。
+  Tier D 复用同一条实体路径:Simple 计算器的 `shouldDamageEntity=false` 与
+  `getKnockbackMultiplier` 在捕获阶段由主线程调用,worker 只算曝光 + 击退,
+  `ExplosionEntityApplication` 在 `damage==0` 时跳过 `hurtServer`。
 
 #### 2.2.1 方块 worker 与实体捕获的相位重叠
 
@@ -181,13 +202,19 @@
   `ExplosionEntityDamageComputationTest`、`ExplosionEntityApplicationTest`、
   `ExplosionKnockbackTest`、`ExplosionEligibilityTest`、`WorldReadViewTest`、
   `ExplosionCapturedBlockGetterTest`、`ExplosionBlockStageEntityCallbackTest`、
-  `ExplosionStatsTest`(计数器/耗时格式与 reset)。
+  `ExplosionStatsTest`(计数器/耗时格式与 reset)、
+  `WindChargeExplosionRulesTest`(Tier D 方块规则的逐方块差分:immune tag 有成员/为空/缺失
+  三种状态,期望值直接调用原版 `SimpleExplosionDamageCalculator` 得到)。
 - `:fabric:runGameTest`:端到端服务端 gametest;`ExplosionDynamicShapeGameTest` 把
   moving piston / shulker box / bamboo / pointed dripstone / sulfur spike 放进真实的 TNT 爆炸
-  包络,并行开关两次都必须跑完(修复前该用例以 `MovingPistonBlock.getBlockEntity` NPE 失败)。
+  包络,并行开关两次都必须跑完(修复前该用例以 `MovingPistonBlock#getBlockEntity` NPE 失败)。
    `ChunkGridCacheReloadGameTest` 覆盖区块卸载/重载后的 ChunkGrid 缓存复用:先证明 cache hit
   能看到同 chunk 对象的活编辑(C/P 阶段),再让 rig 所在 chunk 卸载、重载并重建资源,同矩形爆炸
   必须保持 vanilla 一致性(修复前陈旧 grid 会把半径 8 爆炸炸出黑曜石破坏)。
+   `WindChargeDeathExplosionGameTest` 覆盖 Tier D 的两个入口条件:①真实服务端 tag 下捕获的
+   immune 方块(barrier/bedrock)与逐方块语义和原版计算器一致;②同 tick 处死 N 只蓄风蠹虫的
+   死亡爆炸全部走管线,受害者实例总数恰为 `N(N+1)/2`(N−i 具未移除尸体 + 每发一颗珍珠),
+   证明发射点身份、Tier D 路由与 Θ(N²) 受害者枚举的端到端行为。
 
 ## 6. 相关文档
 

@@ -6,10 +6,12 @@ import com.github.uright008.nt.core.NtWorker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.ExplosionDamageCalculator;
 import net.minecraft.world.level.ServerExplosion;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -94,6 +96,11 @@ public final class ExplosionBlockStage {
     };
 
     private static final BlockExplodeDecider DEFAULT_EXPLODE_DECIDER = (pos, block, remainingPower) -> remainingPower > 0.0F;
+
+    /** Tier D with {@code shouldBlockExplode == false}: vanilla's decider never
+     *  adds a cell, so the result list stays empty while the ray RNG is still
+     *  consumed exactly as vanilla does. */
+    private static final BlockExplodeDecider NEVER_EXPLODE_DECIDER = (pos, block, remainingPower) -> false;
 
     private ExplosionBlockStage() {}
 
@@ -213,6 +220,25 @@ public final class ExplosionBlockStage {
             entityExplodeDecisions = null;
             resistanceCalc = DEFAULT_RESISTANCE_CALC;
             explodeDecider = DEFAULT_EXPLODE_DECIDER;
+        } else if (ExplosionEligibility.isWindChargeDeathBlast(ctx.damageCalculator(),
+                ctx.source() instanceof LivingEntity)) {
+            // Tier D: the Wind Charged death explosion singleton. Its block rules
+            // are vanilla SimpleExplosionDamageCalculator semantics, captured on
+            // the main thread here (the singleton reads its immune tag once at
+            // class-init; the capture mirrors the instance, not a fresh tag read).
+            // Everything worker-side below is pure: captured block identities and
+            // two constants, no registry/level/calculator access (T2).
+            WindChargeExplosionRules.BlockRules rules = WindChargeExplosionRules.rules(ctx);
+            entityResistanceDeltas = null;
+            entityExplodeDecisions = null;
+            if (rules.defaultResistance()) {
+                resistanceCalc = DEFAULT_RESISTANCE_CALC;
+            } else {
+                final Block[] immuneBlocks = rules.immuneBlocks();
+                resistanceCalc = (pos, block, fluid, baseRes) ->
+                        WindChargeExplosionRules.resistancePowerCost(block, immuneBlocks);
+            }
+            explodeDecider = rules.explodesBlocks() ? DEFAULT_EXPLODE_DECIDER : NEVER_EXPLODE_DECIDER;
         } else if (ctx.damageCalculator() instanceof net.minecraft.world.level.EntityBasedExplosionDamageCalculator
                 && ctx.source() != null) {
             // Tier B. The source entity's callbacks are arbitrary code that can

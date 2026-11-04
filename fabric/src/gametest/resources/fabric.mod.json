@@ -12,6 +12,7 @@
       "com.github.uright008.nt.explosion.MinecartTntParityGameTest",
       "com.github.uright008.nt.explosion.TntChamberParityGameTest",
       "com.github.uright008.nt.explosion.TntPrimedExplosionParityGameTest",
+      "com.github.uright008.nt.explosion.WindChargeDeathExplosionGameTest",
       "com.github.uright008.nt.explosion.ChunkGridCacheReloadGameTest"
     ]
   }

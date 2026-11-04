@@ -16,6 +16,7 @@ import net.minecraft.util.profiling.Profiler;
 import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.ExplosionDamageCalculator;
 import net.minecraft.world.level.ServerExplosion;
@@ -137,7 +138,8 @@ public abstract class ServerExplosionMixin {
     // ──────────────────────────────────────────────
     @Unique
     private ExplosionEligibility.Tier resolveTier() {
-        return ExplosionEligibility.resolveTier(this.damageCalculator.getClass());
+        return ExplosionEligibility.resolveTier(this.damageCalculator,
+                this.source instanceof LivingEntity);
     }
 
     @Unique
