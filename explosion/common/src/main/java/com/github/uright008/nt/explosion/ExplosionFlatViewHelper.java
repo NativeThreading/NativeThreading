@@ -127,10 +127,16 @@ public final class ExplosionFlatViewHelper {
     /**
      * Like {@link #fillSectioned} but also classifies the entity-context blocks in
      * the filled view (scaffolding / liquid / powder snow) for the entity stage's
-     * per-entity exposure routing. Computed inline during the fill so the caller
-     * avoids a second O(N) scan; the per-cell classification short-circuits once
-     * every category has been observed (the common case is none, so the
-     * classification piggybacks on the palette reads that already happen).
+     * per-entity exposure routing.
+     *
+     * <p>The classification runs as a per-section prefilter: the section palette is
+     * scanned once (palette-sized, not cell-sized), and only sections whose palette
+     * contains a context block pay the per-cell {@code getBlock()/instanceof}
+     * checks. A palette may retain entries for blocks no longer present (block
+     * removal never shrinks it), so a palette hit only means "run the exact
+     * per-cell scan"; a palette miss is conclusive because a section cannot contain
+     * a state that is absent from its palette. In the common case (no context
+     * blocks anywhere) the fill loop degrades to a plain state read + array write.</p>
      */
     public static EntityContextFlags fillSectionedWithContext(BlockState[] dst,
                                                               int minX, int minY, int minZ,
@@ -164,25 +170,55 @@ public final class ExplosionFlatViewHelper {
                             }
                         }
                     } else {
-                        for (int z = zMin; z <= zMax; z++) {
-                            int zOff = (z - minZ) * strideZ;
-                            int lz = z & 15;
-                            for (int y = yMin; y <= yMax; y++) {
-                                int i = zOff + (y - minY) * strideY + (xMin - minX);
-                                int ly = y & 15;
-                                for (int x = xMin; x <= xMax; x++, i++) {
-                                    BlockState state = section.getBlockState(x & 15, ly, lz);
-                                    dst[i] = state;
-                                    if (!stateDependent || !hasLiquid || !hasPowderSnow) {
-                                        Block block = state.getBlock();
-                                        if (!stateDependent && isStateDependentContextBlock(block)) {
-                                            stateDependent = true;
-                                        }
-                                        if (!hasLiquid && isPlainLiquidBlock(block)) {
-                                            hasLiquid = true;
-                                        }
-                                        if (!hasPowderSnow && isPowderSnowBlock(block)) {
-                                            hasPowderSnow = true;
+                        // Palette prefilter: the per-cell instanceof scan is only
+                        // needed when the palette can contain a context block.
+                        boolean[] paletteHit = new boolean[1];
+                        section.getStates().forEachInPalette(state -> {
+                            if (paletteHit[0]) return;
+                            Block block = state.getBlock();
+                            if (isStateDependentContextBlock(block)
+                                    || isPlainLiquidBlock(block)
+                                    || isPowderSnowBlock(block)) {
+                                paletteHit[0] = true;
+                            }
+                        });
+                        if (!paletteHit[0]) {
+                            // Hot path: no context block can occur in this section.
+                            for (int z = zMin; z <= zMax; z++) {
+                                int zOff = (z - minZ) * strideZ;
+                                int lz = z & 15;
+                                for (int y = yMin; y <= yMax; y++) {
+                                    int i = zOff + (y - minY) * strideY + (xMin - minX);
+                                    int ly = y & 15;
+                                    for (int x = xMin; x <= xMax; x++, i++) {
+                                        dst[i] = section.getBlockState(x & 15, ly, lz);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Exact per-cell scan: a stale palette entry (block
+                            // removed but kept in the palette) makes the prefilter
+                            // conservative, never wrong.
+                            for (int z = zMin; z <= zMax; z++) {
+                                int zOff = (z - minZ) * strideZ;
+                                int lz = z & 15;
+                                for (int y = yMin; y <= yMax; y++) {
+                                    int i = zOff + (y - minY) * strideY + (xMin - minX);
+                                    int ly = y & 15;
+                                    for (int x = xMin; x <= xMax; x++, i++) {
+                                        BlockState state = section.getBlockState(x & 15, ly, lz);
+                                        dst[i] = state;
+                                        if (!stateDependent || !hasLiquid || !hasPowderSnow) {
+                                            Block block = state.getBlock();
+                                            if (!stateDependent && isStateDependentContextBlock(block)) {
+                                                stateDependent = true;
+                                            }
+                                            if (!hasLiquid && isPlainLiquidBlock(block)) {
+                                                hasLiquid = true;
+                                            }
+                                            if (!hasPowderSnow && isPowderSnowBlock(block)) {
+                                                hasPowderSnow = true;
+                                            }
                                         }
                                     }
                                 }
